@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"net"
+	"strings"
 
 	"go.uber.org/zap"
 )
@@ -11,34 +12,62 @@ func main() {
 	logger, _ := zap.NewProduction()
 	defer logger.Sync()
 
-	sugar := logger.Sugar()
+	store := NewStore(logger)
 
 	lis, err := net.Listen("tcp", "localhost:6379")
 	if err != nil {
-		sugar.Fatalf("Failed to create TCP Listener on port :6379, %s", err.Error())
+		logger.Fatal("Failed to create TCP Listener on port :6379", zap.Error(err))
 	}
-	sugar.Infof("TCP Listener created on port :6379")
+	logger.Info("TCP Listener created on port :6379")
 
 	for {
 		conn, err := lis.Accept()
 		if err != nil {
-			sugar.Errorf("Failed to accept incoming connection, %s", err.Error())
+			logger.Error("Failed to accept incoming connection", zap.Error(err))
 		}
 
-		go handleConnection(conn)
+		go handleConnection(conn, store)
 	}
 }
 
-func handleConnection(conn net.Conn) {
+func handleConnection(conn net.Conn, store *Store) {
 	defer conn.Close()
+	reader := NewRESPReader(conn)
+	writer := NewRESPWriter(conn)
 
-	buf := make([]byte, 1024)
+	store.logger.Info("new client connected")
+
 	for {
-		n, err := conn.Read(buf)
+		val, err := reader.Read()
 		if err != nil {
+			store.logger.Info("client disconnected")
 			return
 		}
-		fmt.Printf("received: %q\n", buf[:n])
-		_, _ = conn.Write(buf[:n])
+		if val.typ != '*' || len(val.array) == 0 {
+			writer.WriteError("expected array")
+			continue
+		}
+
+		cmd := strings.ToUpper(val.array[0].str)
+		args := val.array[1:]
+
+		handleCommand(writer, cmd, args, store)
+	}
+}
+
+func handleCommand(w *RESPWriter, cmd string, args []Value, s *Store) {
+	switch cmd {
+	case "PING":
+		s.Ping(w)
+	case "ECHO":
+		s.Echo(w, args)
+	case "SET":
+		s.Set(w, args)
+	case "GET":
+		s.Get(w, args)
+	case "DEL":
+		s.Del(w, args)
+	default:
+		w.WriteError(fmt.Sprintf("unknown command '%s'", cmd))
 	}
 }
